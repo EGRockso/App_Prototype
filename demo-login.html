@@ -11,8 +11,8 @@
   <link rel="stylesheet" href="assets/styles.css" />
   <script src="assets/navigation.js" defer></script>
   <link rel="stylesheet" href="assets/analytics-consent.css?v=20261126-ux" />
-  <script type="module" src="assets/analytics.js?v=20261126-ux"></script>
-  <script type="module" src="assets/minimal-audience.js?v=20261126-ux"></script>
+  <script type="module" src="assets/analytics.js?v=20261128-waitlist"></script>
+  <script type="module" src="assets/minimal-audience.js?v=20261128-waitlist"></script>
 </head>
 <body>
   <!-- HEADER -->
@@ -110,8 +110,8 @@
             <a href="index.html" class="btn btn-ghost">Retour au site</a>
           </div>
 
-          <div id="signup-meta" class="login-meta"></div>
-          <div id="signup-error" class="login-error"></div>
+          <div id="signup-meta" class="login-meta" role="status"></div>
+          <div id="signup-error" class="login-error" role="alert"></div>
         </form>
       </section>
     </div>
@@ -167,6 +167,7 @@
       signupSubmit.textContent = "Inscription en cours…";
 
       try {
+        const reportConversion = window.RocksoAnalytics?.prepareWaitlistConversion?.();
         const { data, error } = await sb.functions.invoke("request-beta-access", {
           body: {
             email,
@@ -177,22 +178,15 @@
           },
         });
 
-        if (error) {
-          console.error("Erreur request-beta-access:", error);
-          throw error;
-        }
-
-        // Analytics only: preserve the existing form behavior and payload.
-        if (data?.ok === true && data?.alreadyRegistered === false) {
-          window.dispatchEvent(new CustomEvent("rockso:early-access-confirmed"));
+        if (error || data?.ok !== true) {
+          throw error || new Error("Invalid waitlist response");
         }
 
         setSignupState({
-          meta: data?.alreadyRegistered
-            ? "Vous êtes déjà sur la liste. Vous recevrez les informations de lancement."
-            : "Vous êtes sur la liste ! Un e-mail de confirmation devrait vous parvenir sous peu. Pensez à vérifier vos courriers indésirables. Nous vous préviendrons dès l’ouverture de Rockso.",
+          meta: "Merci, nous avons reçu votre demande. Si vous recevez un e-mail de confirmation, il peut se trouver dans vos courriers indésirables.",
         });
         signupForm.reset();
+        void reportConversion?.(data.conversion_token);
       } catch (e) {
         console.error(e);
         setSignupState({

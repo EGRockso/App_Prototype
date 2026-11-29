@@ -1,7 +1,6 @@
 // Independent baseline, dormant until its collection scope is approved.
 // No visitor/session ID, cookies, localStorage, fingerprint or individual path.
 import { analyticsConfig } from './analytics-config.js?v=20261028-engagement';
-import { readUtm, downloadPlatform } from './analytics.js?v=20261126-ux';
 const pages={ '/':['home_fr','fr','landing_page_viewed'], '/index.html':['home_fr','fr','landing_page_viewed'], '/index-en.html':['home_en','en','landing_page_viewed'], '/demo-login.html':['early_access_fr','fr','early_access_page_viewed'], '/demo-login-en.html':['early_access_en','en','early_access_page_viewed'] };
 export async function mountMinimalAudience(){
  const page=pages[location.pathname];
@@ -11,6 +10,10 @@ export async function mountMinimalAudience(){
  try{
   const response=await fetch(endpoint,{credentials:'omit',referrerPolicy:'no-referrer'});const config=response.ok?await response.json():null;
   if(!config?.minimal_enabled)return;
+  // Load the same analytics module version as the host page.
+  const analyticsUrl=new URL('./analytics.js',import.meta.url);
+  analyticsUrl.search=new URL(import.meta.url).search;
+  const {readUtm,downloadPlatform}=await import(analyticsUrl.href);
   const utm=readUtm(location.search);
   const properties={page_id:page[0],language:page[1],...utm};
   for(const link of document.querySelectorAll('a[href]')){
@@ -25,8 +28,6 @@ export async function mountMinimalAudience(){
    if(destination && link.matches('[data-analytics-download][data-analytics-placement="footer"]'))void send('download_clicked',{download_platform:destination,placement:'footer'});
    try { const url=new URL(link.href,location.href);if(url.origin===location.origin && ['/demo-login.html','/demo-login-en.html'].includes(url.pathname))void send('landing_cta_clicked',{destination:'early_access'}); }catch{}
   });
-  // This is a UI signal, not the authoritative count of confirmed prospects.
-  window.addEventListener('rockso:early-access-confirmed',()=>void send('early_access_submitted'));
  }catch{/* Counts never block the website. */}
 }
 if(typeof window!=='undefined')void mountMinimalAudience();

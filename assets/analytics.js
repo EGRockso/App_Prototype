@@ -17,6 +17,7 @@ const CONSENT_DURATION = 180 * 24 * 60 * 60 * 1000;
 const SESSION_DURATION = 30 * 60 * 1000;
 const UTM_KEYS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+const WAITLIST_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[0-9]{10}\.[a-f0-9]{64}$/i;
 const PAGES = Object.freeze({
   "/": ["home_fr", "fr", "landing_page_viewed"],
   "/index.html": ["home_fr", "fr", "landing_page_viewed"],
@@ -30,15 +31,12 @@ const LEGAL_PAGES = new Set([
   "/account-deletion.html", "/account-deletion-en.html",
 ]);
 const EVENTS = new Set([
-  "landing_page_viewed", "early_access_page_viewed", "early_access_submitted", "download_clicked",
+  "landing_page_viewed", "early_access_page_viewed", "download_clicked",
   ...ENGAGEMENT_EVENTS,
 ]);
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export { safeUtmValue, readUtm } from "./acquisition.js?v=20261024-privacy";
-export function isNewSignup(data, error) {
-  return !error && data?.ok === true && data?.alreadyRegistered === false;
-}
 
 export function downloadPlatform(href, base) {
   if (!href || href.trim().startsWith("#")) return null;
@@ -172,6 +170,7 @@ function mountAnalytics() {
   let sdk = null;
   let sdkPromise = null;
   let controller = null;
+  let waitlistController = null;
   let epoch = 0;
   let pending = [];
   let viewed = false;
@@ -289,6 +288,8 @@ function mountAnalytics() {
     viewed = false;
     controller?.abort();
     controller = null;
+    waitlistController?.abort();
+    waitlistController = null;
     if (sdk) {
       sdk.opt_out_capturing({ clear_persistence: true });
       sdk.clear_opt_in_out_capturing();
@@ -619,9 +620,6 @@ function mountAnalytics() {
     if (document.visibilityState === "visible" && choice?.accepted && !readChoice()?.accepted) { choice = null; stop(); }
     if (document.visibilityState === "visible") startSections(); else stopSections();
   });
-  window.addEventListener("rockso:early-access-confirmed", () => {
-    if (page?.[2] === "early_access_page_viewed") record("early_access_submitted");
-  });
   document.addEventListener("click", event => {
     if (!allowed() || event.defaultPrevented || event.button !== 0) return;
     const ctaLink = event.target.closest?.("a[data-analytics-cta]");
@@ -647,6 +645,38 @@ function mountAnalytics() {
 
   window.RocksoAnalytics = Object.freeze({
     openPreferences,
+    // Each successful request carries a receipt. Only the server can count an acquisition.
+    prepareWaitlistConversion() {
+      if (!production || !configurationUrl || page?.[2] !== "early_access_page_viewed" || !allowed()) return;
+      const startedAtEpoch = epoch;
+      const consentDate = choice.createdAt;
+      const canSend = () => epoch === startedAtEpoch && allowed() && readChoice()?.createdAt === consentDate;
+      return async token => {
+        try {
+          if (!WAITLIST_TOKEN.test(token)) return;
+          if (!canSend()) return;
+          waitlistController ??= new AbortController();
+          const { signal } = waitlistController;
+          const response = await fetch(configurationUrl, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal });
+          const config = response.ok ? await response.json() : null;
+          if (config?.landing_enabled !== true || !canSend()) return;
+          const visit = sessionData();
+          if (!visit) return;
+          await fetch(new URL("request-beta-access", configurationUrl), {
+            method: "POST", headers: { "content-type": "application/json" },
+            credentials: "omit", referrerPolicy: "no-referrer", signal,
+            body: JSON.stringify({
+              mode: "waitlist_conversion",
+              conversion_token: token,
+              analytics: {
+                consent: true, consent_version: CONSENT_VERSION, distinct_id: visit.id,
+                language: page[1], platform: platform(), ...visit.utm,
+              },
+            }),
+          });
+        } catch { /* Optional measurement must never affect the form. */ }
+      };
+    },
     enableTestMode() {
       if (!local) return false;
       storage.set("sessionStorage", TEST_KEY, "enabled");
