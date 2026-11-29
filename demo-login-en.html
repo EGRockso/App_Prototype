@@ -11,8 +11,8 @@
   <link rel="stylesheet" href="assets/styles.css" />
   <script src="assets/navigation.js" defer></script>
   <link rel="stylesheet" href="assets/analytics-consent.css?v=20261126-ux" />
-  <script type="module" src="assets/analytics.js?v=20261126-ux"></script>
-  <script type="module" src="assets/minimal-audience.js?v=20261126-ux"></script>
+  <script type="module" src="assets/analytics.js?v=20261128-waitlist"></script>
+  <script type="module" src="assets/minimal-audience.js?v=20261128-waitlist"></script>
 </head>
 <body>
   <!-- HEADER -->
@@ -110,8 +110,8 @@
             <a href="index-en.html" class="btn btn-ghost">Back to site</a>
           </div>
 
-          <div id="signup-meta" class="login-meta"></div>
-          <div id="signup-error" class="login-error"></div>
+          <div id="signup-meta" class="login-meta" role="status"></div>
+          <div id="signup-error" class="login-error" role="alert"></div>
         </form>
       </section>
     </div>
@@ -168,6 +168,7 @@
       signupSubmit.textContent = "Signing up…";
 
       try {
+        const reportConversion = window.RocksoAnalytics?.prepareWaitlistConversion?.();
         const { data, error } = await sb.functions.invoke("request-beta-access", {
           body: {
             email,
@@ -178,22 +179,15 @@
           },
         });
 
-        if (error) {
-          console.error("Error calling request-beta-access:", error);
-          throw error;
-        }
-
-        // Analytics only: preserve the existing form behavior and payload.
-        if (data?.ok === true && data?.alreadyRegistered === false) {
-          window.dispatchEvent(new CustomEvent("rockso:early-access-confirmed"));
+        if (error || data?.ok !== true) {
+          throw error || new Error("Invalid waitlist response");
         }
 
         setSignupState({
-          meta: data?.alreadyRegistered
-            ? "You're already on the list. You'll receive the launch information."
-            : "You're on the list! You should receive a confirmation email shortly. Remember to check your spam folder. We'll let you know when Rockso launches.",
+          meta: "Thank you. We’ve received your request. If you receive a confirmation email, it may be in your spam folder.",
         });
         signupForm.reset();
+        void reportConversion?.(data.conversion_token);
       } catch (e) {
         console.error(e);
         setSignupState({

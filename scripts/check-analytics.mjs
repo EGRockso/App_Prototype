@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import {
-  safeUtmValue, readUtm, isNewSignup, downloadPlatform, filterSdkEvent, sdkOptions,
+  safeUtmValue, readUtm, downloadPlatform, filterSdkEvent, sdkOptions,
   CONSENT_KEY, SESSION_KEY, TEST_KEY, BASE_CONSENT_VERSION as CONSENT_VERSION, CONSENT_VERSION as RELEASE_CONSENT_VERSION, ENGAGEMENT_CONSENT_VERSION, CTA_KEY, SDK_URL, SDK_INTEGRITY,
 } from '../assets/analytics.js';
 import { analyticsConfig } from '../assets/analytics-config.js';
@@ -37,7 +37,8 @@ if (sdkPath) {
  assert.equal('sha384-'+createHash('sha384').update(sdkSource).digest('base64'), SDK_INTEGRITY);
 }
 const browser=await chromium.launch({headless:true,...(process.env.ROCKSO_BROWSER_PATH?{executablePath:process.env.ROCKSO_BROWSER_PATH}:{})});
-const stub=`window.__signupCalls=[]; window.__signupReply={data:{ok:true,alreadyRegistered:false},error:null}; window.supabase={createClient:()=>({auth:{getUser:async()=>({data:{user:{id:'local-demo-fixture'}},error:null})},functions:{invoke:async(name,options)=>{window.__signupCalls.push({name,body:options.body}); if(window.__signupDelay)return await new Promise(resolve=>window.__signupResolve=resolve);return window.__signupReply;}}})};`;
+const tokenFixture=()=>crypto.randomUUID()+'.1893456000.'+'a'.repeat(64);
+const stub=`window.__signupCalls=[]; window.__signupReply={data:{ok:true,conversion_token:${JSON.stringify(tokenFixture())}},error:null}; window.supabase={createClient:()=>({auth:{getUser:async()=>({data:{user:{id:'local-demo-fixture'}},error:null})},functions:{invoke:async(name,options)=>{window.__signupCalls.push({name,body:options.body}); if(window.__signupDelay)return await new Promise(resolve=>window.__signupResolve=resolve);return window.__signupReply;}}})};`;
 async function setup({test=true,production=false,token='',runtimeConfiguration=false,minimal=false,configurationEnabled=true,shippedConfiguration=false,sourceClassification=false,engagement=false,deviceOptions={}}={}) {
  // PostHog excludes HeadlessChrome/automation as bots. Exercise the normal
  // visitor pipeline without weakening the SDK's production bot filter.
@@ -46,9 +47,13 @@ async function setup({test=true,production=false,token='',runtimeConfiguration=f
   Object.defineProperty(Navigator.prototype,'webdriver',{get:()=>false});
   if(navigator.userAgentData)Object.defineProperty(Object.getPrototypeOf(navigator.userAgentData),'brands',{get:()=>[{brand:'Chromium',version},{brand:'Google Chrome',version}]});
  },browser.version().split('.')[0]);
- const posthogRequests=[];const collectorRequests=[];let configurationGate=null;
+ const posthogRequests=[];const collectorRequests=[];const conversionRequests=[];let configurationGate=null;
  await context.route('**/*',async route=>{
   const url=new URL(route.request().url());
+  if(url.hostname==='hegtnyarfeoyapobysee.supabase.co' && url.pathname==='/functions/v1/request-beta-access'){
+   if(route.request().method()==='POST')conversionRequests.push({body:route.request().postDataJSON(),headers:route.request().headers()});
+   return route.fulfill({contentType:'application/json',body:'{"ok":true}',headers:{'access-control-allow-origin':'*','access-control-allow-methods':'POST, OPTIONS','access-control-allow-headers':'content-type'}});
+  }
   if(url.hostname==='hegtnyarfeoyapobysee.supabase.co' && url.pathname==='/functions/v1/analytics-collect'){
    collectorRequests.push({method:route.request().method(),body:route.request().postData()});
    if(route.request().method()==='GET' && configurationGate)await configurationGate();
@@ -75,7 +80,7 @@ async function setup({test=true,production=false,token='',runtimeConfiguration=f
  });
  if(test)await context.addInitScript(({TEST_KEY})=>{if(location.hostname==='127.0.0.1')sessionStorage.setItem(TEST_KEY,'enabled');},{TEST_KEY});
  const page=await context.newPage();
- return {context,page,posthogRequests,collectorRequests,setConfigurationEnabled:value=>{configurationEnabled=value;},setConfigurationGate:value=>{configurationGate=value;},origin:production?'https://rockso.app':base};
+ return {context,page,posthogRequests,collectorRequests,conversionRequests,setConfigurationEnabled:value=>{configurationEnabled=value;},setConfigurationGate:value=>{configurationGate=value;},origin:production?'https://rockso.app':base};
 }
 const events=async page=>{
  await page.waitForFunction(()=>!!window.RocksoAnalytics);
@@ -234,10 +239,9 @@ try {
   for(const query of ['?utm_source=social&utm_content=a%40example.com','?utm_source=a&utm_source=b','?utm_source=social&token=secret','?utm_campaign=clean&email=a%40example.com','?utm_source=double%2540encoded'])assert.deepEqual(readUtm(query),{});
   assert.deepEqual(readUtm('?utm_source=social&gclid=private-click&unknown=ignored'),{utm_source:'social'});
  });
- await check('Supabase conversion contract is strict; business UI remains unchanged',async()=>{
-  assert.equal(isNewSignup({ok:true,alreadyRegistered:false},null),true);
-  for(const data of [null,{}, {ok:false,alreadyRegistered:false},{ok:true},{ok:'true',alreadyRegistered:false},{ok:true,alreadyRegistered:true}])assert.equal(isNewSignup(data,null),false);
-  assert.equal(isNewSignup({ok:true,alreadyRegistered:false},{message:'error'}),false);
+ await check('the browser rejects direct waitlist conversion events',async()=>{
+  const event={event:'early_access_submitted',properties:{page_id:'early_access_fr',language:'fr'}};
+  assert.equal(filterSdkEvent(event,{allowed:true,id:crypto.randomUUID()}),null);
  });
  await check('only genuine store destinations qualify; hash/relative/unsafe destinations do not',async()=>{
   for(const href of ['#','#download','','/index.html','javascript:alert(1)','https://apps.apple.com.evil.invalid/app/id123','https://play.google.com/store/apps/details','https://apps.apple.com/','https://u:p@apps.apple.com/app/id123'])assert.equal(downloadPlatform(href,base),null);
@@ -338,22 +342,67 @@ try {
   assert.ok(!/private|example.invalid|never-send|utm_source/.test(text));await context.close();
  });
  for(const [file,english] of [['demo-login.html',false],['demo-login-en.html',true]]){
-  await check(file+': new/existing/error/malformed responses and original form payload',async()=>{
-   const {context,page,posthogRequests}=await setup();await page.goto(base+'/'+file);await accept(page,english);
-   const button=page.locator('#signup-submit');await button.click();assert.equal(await page.evaluate(()=>window.__signupCalls.length),0);
-   const cases=[{data:{ok:true,alreadyRegistered:true},error:null},{data:{ok:false,alreadyRegistered:false},error:null},{data:null,error:null},{data:{},error:null},{data:{ok:true,alreadyRegistered:false},error:{message:'simulated'}},{data:{ok:true,alreadyRegistered:false,email:'not-sent@example.invalid'},error:null}];
-   for(const reply of cases){
+  await check(file+': indistinguishable success, errors, and consented receipt relay',async()=>{
+   const {context,page,origin,posthogRequests,collectorRequests,conversionRequests}=await setup({test:false,production:true,shippedConfiguration:true,token:realToken});
+   await page.goto(origin+'/'+file+'?utm_source=partner&utm_campaign=launch');
+   await accept(page,english);
+   const button=page.locator('#signup-submit');
+   const submit=async reply=>{
     await page.evaluate(value=>window.__signupReply=value,reply);
-    await page.locator('#signup-email').fill('not-sent@example.invalid');await page.locator('#signup-role').selectOption('coach');await page.locator('#signup-organisation').fill('NOT SENT TO POSTHOG');
-    await button.click();await page.waitForFunction(()=>!document.querySelector('#signup-submit').disabled);
+    await page.locator('#signup-email').fill('private@example.invalid');
+    await page.locator('#signup-role').selectOption('coach');
+    await page.locator('#signup-organisation').fill('Private Club');
+    await button.click();
+    await page.waitForFunction(()=>!document.querySelector('#signup-submit').disabled);
+   };
+   await button.click();
+   assert.equal(await page.evaluate(()=>window.__signupCalls.length),0);
+   const tokens=[tokenFixture(),tokenFixture(),tokenFixture()];
+   const messages=[];
+   for(const [i,token] of tokens.entries()){
+    const relaySent=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/request-beta-access'));
+    await submit({data:{ok:true,conversion_token:token},error:null});
+    await relaySent;assert.equal(conversionRequests.length,i+1);
+    messages.push(await page.getByRole('status').first().textContent());
    }
-   assert.deepEqual((await events(page)).map(e=>e.event),['early_access_page_viewed','early_access_submitted']);
-   assert.ok(!JSON.stringify(await events(page)).includes('not-sent'));assert.ok(!JSON.stringify(await events(page)).includes('NOT SENT'));
+   assert.equal(new Set(messages).size,1);
+   assert.match(messages[0],english?/received your request/:/reçu votre demande/);
    const calls=await page.evaluate(()=>window.__signupCalls);
-   assert.equal(calls.length,cases.length);assert.ok(calls.every(c=>c.name==='request-beta-access'&&Object.keys(c.body).sort().join(',')==='email,locale,organisation,role,source'));
-   assert.equal(calls[0].body.source,english?'early_access_web_en':'early_access_web');
+   assert.equal(calls.length,3);
+   for(const [i,token] of tokens.entries()){
+    const admission=calls[i],relay=conversionRequests[i];
+    assert.equal(admission.name,'request-beta-access');
+    assert.deepEqual(Object.keys(admission.body).sort(),['email','locale','organisation','role','source']);
+    assert.equal(admission.body.source,english?'early_access_web_en':'early_access_web');
+    assert.equal(relay.headers.authorization,undefined);assert.equal(relay.headers.cookie,undefined);assert.equal(relay.headers.referer,undefined);
+    assert.deepEqual(Object.keys(relay.body).sort(),['analytics','conversion_token','mode']);
+    assert.equal(relay.body.conversion_token,token);
+    assert.equal(relay.body.mode,'waitlist_conversion');
+    const measurement=relay.body.analytics;
+    assert.deepEqual(Object.keys(measurement).sort(),['consent','consent_version','distinct_id','language','platform','utm_campaign','utm_source']);
+    assert.equal(measurement.consent,true);
+    assert.equal(measurement.consent_version,RELEASE_CONSENT_VERSION);
+    assert.equal(measurement.language,english?'en':'fr');
+    assert.equal(measurement.distinct_id,JSON.parse(await stored(page,'sessionStorage',SESSION_KEY)).id);
+    assert.equal(measurement.utm_campaign,'launch');assert.equal(measurement.utm_source,'partner');
+    assert.doesNotMatch(JSON.stringify(relay.body),/@|Private Club|coach/);
+   }
+   for(const reply of [{data:null,error:{message:'simulated'}},{data:{ok:false},error:null},{data:null,error:null}]){
+    await submit(reply);
+    assert.match(await page.locator('#signup-error').textContent(),english?/Technical error/:/Erreur technique/);
+    assert.equal(await page.locator('#signup-meta').textContent(),'');
+   }
+   for(const data of [{ok:true},{ok:true,conversion_token:'invalid'},{ok:true,alreadyRegistered:false},{ok:true,alreadyRegistered:true}]){
+    await submit({data,error:null});assert.equal(await page.locator('#signup-meta').textContent(),messages[0]);
+   }
+   assert.equal(conversionRequests.length,3);
+   await open(page);await refuse(page,english);
+   await submit({data:{ok:true,conversion_token:tokenFixture()},error:null});
+   assert.equal(conversionRequests.length,3);
+   assert.equal(await page.locator('#signup-meta').textContent(),messages[0]);
+   assert.ok(![...posthogRequests,...collectorRequests].some(r=>r.body?.includes('early_access_submitted')));
    assert.equal((await button.textContent()).trim(),english?'Notify me at launch':'Me prévenir au lancement');
-   assert.deepEqual(posthogRequests,[]);await context.close();
+   await context.close();
   });
  }
  await check('download # is ignored; valid download records only platform and fixed placement',async()=>{
@@ -365,15 +414,29 @@ try {
   assert.equal(e.properties.placement,'footer');assert.ok(!JSON.stringify(e).includes('apple.com'));await context.close();
  });
  await check('withdrawal from a legal page purges the session and blocks an in-flight signup conversion',async()=>{
-  const {context,page,posthogRequests}=await setup();await page.goto(base+'/demo-login.html');await accept(page);
+  const {context,page,origin,conversionRequests}=await setup({test:false,production:true,shippedConfiguration:true,token:realToken});await page.goto(origin+'/demo-login.html');await accept(page);
   await page.evaluate(()=>window.__signupDelay=true);await page.locator('#signup-email').fill('not-sent@example.invalid');await page.locator('#signup-submit').click();
-  const legal=await context.newPage();await legal.goto(base+'/privacy.html');assert.deepEqual(await events(legal),[]);
+  const legal=await context.newPage();await legal.goto(origin+'/privacy.html');assert.deepEqual(await events(legal),[]);
   await open(legal);await refuse(legal);
-  await page.waitForFunction(()=>window.RocksoAnalytics.getTestEvents().length===0);
-  assert.equal(await stored(page,'sessionStorage',SESSION_KEY),null);
-  await page.evaluate(()=>window.__signupResolve({data:{ok:true,alreadyRegistered:false},error:null}));
+  await page.waitForFunction(key=>sessionStorage.getItem(key)===null,SESSION_KEY);
+  await page.evaluate(token=>window.__signupResolve({data:{ok:true,conversion_token:token},error:null}),tokenFixture());
   await page.waitForFunction(()=>!document.querySelector('#signup-submit').disabled);
-  assert.deepEqual(await events(page),[]);assert.deepEqual(posthogRequests,[]);await context.close();
+  assert.equal(conversionRequests.length,0);
+  await context.close();
+ });
+ await check('withdrawal before the measurement SDK is available cancels the receipt check',async()=>{
+  const s=await setup({test:false,production:true,shippedConfiguration:true});
+  await s.page.goto(s.origin+'/demo-login.html');await accept(s.page);
+  assert.equal(await s.page.evaluate(()=>window.posthog?.__loaded===true),false);
+  let release,entered;
+  const waiting=new Promise(resolve=>{entered=resolve;});
+  const gate=new Promise(resolve=>{release=resolve;});
+  s.setConfigurationGate(async()=>{entered();await gate;});
+  await s.page.locator('#signup-email').fill('withdrawn@example.invalid');
+  await s.page.locator('#signup-submit').click();await waiting;
+  const failed=s.page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith('/analytics-collect')});
+  await open(s.page);await refuse(s.page);release();await failed;
+  assert.equal(s.conversionRequests.length,0);await s.context.close();
  });
  await check('expired/corrupt consent and expired visit IDs fail closed',async()=>{
   const {context,page}=await setup();await page.goto(base+'/');await refuse(page);
@@ -562,10 +625,11 @@ try {
    await s.page.goto(s.origin+'/demo-login.html');await accept(s.page);await waitForCaptures(s.posthogRequests,1);await s.page.waitForTimeout(150);
    let release,entered;const waiting=new Promise(resolve=>{entered=resolve;});
    const gate=new Promise(resolve=>{release=resolve;});s.setConfigurationGate(async()=>{entered();await gate;});
-   await s.page.evaluate(()=>window.dispatchEvent(new CustomEvent('rockso:early-access-confirmed')));await waiting;
+   await s.page.locator('#signup-email').fill('withdrawn@example.invalid');await s.page.locator('#signup-submit').click();await waiting;
    await open(s.page);await refuse(s.page);release();await s.page.waitForTimeout(250);
    assert.equal(s.posthogRequests.filter(r=>r.method==='POST').length,1);
    assert.equal(s.collectorRequests.filter(r=>r.method==='POST').length,1);
+   assert.equal(s.conversionRequests.length,0);
    assert.equal(await stored(s.page,'sessionStorage',SESSION_KEY),null);
    await s.context.close();
   });
@@ -592,7 +656,7 @@ try {
    assert.deepEqual(await context.cookies(),[]);await context.close();
   });
   for(const [home,form,english] of [['index.html','demo-login.html',false],['index-en.html','demo-login-en.html',true]]){
-   await check('real SDK '+(english?'EN':'FR')+': four events, GeoIP disabled, no implicit collection, withdrawal stops transport',async()=>{
+   await check('real SDK '+(english?'EN':'FR')+': three browser events, GeoIP disabled, no implicit collection, withdrawal stops transport',async()=>{
     const {context,page,origin,posthogRequests}=await setup({test:false,production:true,token:realToken});
     await page.goto(origin+'/'+home+'?utm_source=partner&utm_medium=social&utm_campaign=launch-next&utm_content=variant-b&utm_term=multisport#secret-fragment');
     assert.equal(posthogRequests.length,0);await accept(page,english);
@@ -623,15 +687,15 @@ try {
     const popupPromise=page.waitForEvent('popup');await badge.click();const popup=await popupPromise;await popup.close();
     await waitForCaptures(posthogRequests,2);
     await page.goto(origin+'/'+form+'?email=wire-private%40example.invalid');await waitForCaptures(posthogRequests,3);
-    for(const reply of [{data:{ok:true,alreadyRegistered:true},error:null},{data:null,error:{message:'simulated'}},{data:{ok:true,alreadyRegistered:false},error:null}]){
+    for(const reply of [{data:{ok:true,conversion_token:tokenFixture()},error:null},{data:null,error:{message:'simulated'}},{data:{ok:true,conversion_token:tokenFixture()},error:null}]){
      await page.evaluate(value=>window.__signupReply=value,reply);
      await page.locator('#signup-email').fill('wire-private@example.invalid');
      await page.locator('#signup-organisation').fill('wire-private-organisation');
      await page.locator('#signup-submit').click();await page.waitForFunction(()=>!document.querySelector('#signup-submit').disabled);
     }
-    await waitForCaptures(posthogRequests,4);
+    await waitForCaptures(posthogRequests,3);
     const payloads=decodedCaptures(posthogRequests);
-    assert.deepEqual(payloads.map(p=>p.event),['landing_page_viewed','download_clicked','early_access_page_viewed','early_access_submitted']);
+    assert.deepEqual(payloads.map(p=>p.event),['landing_page_viewed','download_clicked','early_access_page_viewed']);
     assert.equal(new Set(payloads.map(p=>p.properties.distinct_id)).size,1);
     for(const p of payloads){
      assert.equal(p.properties.language,english?'en':'fr');
@@ -646,7 +710,7 @@ try {
     assert.deepEqual(await page.evaluate(()=>Object.keys(localStorage)),[CONSENT_KEY]);
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('rockso:early-access-confirmed')));
     await page.waitForTimeout(700);
-    assert.equal(posthogRequests.filter(r=>r.method==='POST').length,4);
+    assert.equal(posthogRequests.filter(r=>r.method==='POST').length,3);
     assert.ok(posthogRequests.every(r=>r.url===SDK_URL || (r.method==='POST' && new URL(r.url).pathname==='/e/') || r.method==='OPTIONS'),'Unexpected flags, replay, logs or other SDK endpoint');
     report.keyedSdkDetails??={sdkVersion:'1.380.0',realPostHogRequests:0,languages:[],events:[],propertyKeys:[]};
     report.keyedSdkDetails.languages.push(english?'en':'fr');
